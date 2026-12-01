@@ -35,7 +35,11 @@ exports.refundPayment = async (req, res) => {
     const result = await paymentService.refundPayment_services(req.hostname, req.body);
 
     let emailMessage = null;
-    if (result && result.refundId && email) {
+    const isRealEmail = typeof email === 'string' &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) &&
+      !email.toLowerCase().includes('not provided');
+
+    if (result && result.refundId && isRealEmail) {
       try {
         await sendRefundEmail(email, {
           orderId: result.orderId,

@@ -2,6 +2,37 @@ const { getPaymentCollection } = require("../models/Payment");
 const { getGatewayCredentials } = require("./refund.setting.services");
 const refundService = require("./refund.service");
 
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const BUSINESS_TIMEZONE = "Asia/Colombo";
+const BUSINESS_TZ_OFFSET = "+05:30"; // Asia/Colombo is fixed UTC+05:30 (no DST)
+
+function parseFilterStartDate(value) {
+  if (typeof value === "string" && DATE_ONLY_REGEX.test(value.trim())) {
+    return new Date(`${value.trim()}T00:00:00.000${BUSINESS_TZ_OFFSET}`);
+  }
+  return new Date(value);
+}
+
+function parseFilterEndDate(value) {
+  if (typeof value === "string" && DATE_ONLY_REGEX.test(value.trim())) {
+    return new Date(`${value.trim()}T23:59:59.999${BUSINESS_TZ_OFFSET}`);
+  }
+  const d = new Date(value);
+  d.setHours(23, 59, 59, 999);
+  return d;
+}
+
+function getCurrentMonthStartInBusinessTz(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: BUSINESS_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === "year")?.value;
+  const month = parts.find((p) => p.type === "month")?.value;
+  return new Date(`${year}-${month}-01T00:00:00.000${BUSINESS_TZ_OFFSET}`);
+}
+
 function extractTenant(hostname) {
   if (!hostname) return 'malkey';
   const tenant = hostname.split(".")[0];
@@ -73,12 +104,8 @@ async function fetchPayments(hostname, query) {
 
   if (from || to) {
     baseFilter.createdAt = {};
-    if (from) baseFilter.createdAt.$gte = new Date(from);
-    if (to) {
-      const toDate = new Date(to);
-      toDate.setHours(23, 59, 59, 999);
-      baseFilter.createdAt.$lte = toDate;
-    }
+    if (from) baseFilter.createdAt.$gte = parseFilterStartDate(from);
+    if (to) baseFilter.createdAt.$lte = parseFilterEndDate(to);
   }
 
   // If status=ALL (or empty), don't filter by paymentStatus value (but still require it exists)
@@ -261,10 +288,8 @@ async function fetchPayments(hostname, query) {
   const totalUSD = (await collection.aggregate(sumAmountPipeline(amountStatsFilter, "USD")).toArray())[0]?.total || 0;
 
   // This-month stats (same filters + createdAt in current month)
-  const monthStart = new Date();
-  monthStart.setDate(1);
-  monthStart.setHours(0, 0, 0, 0);
   const now = new Date();
+  const monthStart = getCurrentMonthStartInBusinessTz(now);
 
   const thisMonthFilter = {
     ...statsFilter,

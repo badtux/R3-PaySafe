@@ -1,7 +1,32 @@
 let BASE_URL;
 // Store tenant globally for conditional rendering
 let CURRENT_TENANT = null;
-const today = new Date().toISOString().split("T")[0]; // e.g., "2025-10-24"
+const DISPLAY_TIMEZONE = "Asia/Colombo";
+
+function formatDateInTimeZone(value, timeZone = DISPLAY_TIMEZONE) {
+  if (!value) return "N/A";
+  const d = value instanceof Date ? value : new Date(value);
+  if (isNaN(d.getTime())) return "N/A";
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(d);
+  const year = parts.find((p) => p.type === "year")?.value;
+  const month = parts.find((p) => p.type === "month")?.value;
+  const day = parts.find((p) => p.type === "day")?.value;
+  return year && month && day ? `${year}-${month}-${day}` : "N/A";
+}
+
+function formatDateTimeInTimeZone(value, timeZone = DISPLAY_TIMEZONE) {
+  if (!value) return "";
+  const d = value instanceof Date ? value : new Date(value);
+  if (isNaN(d.getTime())) return String(value);
+  return d.toLocaleString("en-US", { timeZone });
+}
+
+const today = formatDateInTimeZone(new Date()); // e.g., "2025-10-24"
 const UNIVERSAL_PASSWORD = "admin@123";
 const IS_LOCAL = window.location.hostname.includes("127.0.0.1");
 
@@ -193,19 +218,23 @@ if (typeof document !== 'undefined' && !document.getElementById('copyOnClickStyl
 
 
 
+function formatEmailDisplay(email, orderId) {
+  if (!email || email === 'N/A' || String(email).trim() === '' || String(email).trim().toLowerCase() === 'not provided') {
+    return 'Not Provided';
+  }
+  const cleanEmail = String(email).trim();
+  if (orderId && cleanEmail.toLowerCase().startsWith(`${String(orderId).toLowerCase()}@`)) {
+    return 'Not Provided';
+  }
+  return cleanEmail;
+}
+
 function getDefaultDateRange() {
   const now = new Date();
-  const past = new Date();
-  past.setDate(past.getDate() - 7);
-  const formatDate = (d) => {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
-    return `${y}-${m}-${day}`;
-  };
+  const past = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
   return {
-    from: formatDate(past),
-    to: formatDate(now),
+    from: formatDateInTimeZone(past),
+    to: formatDateInTimeZone(now),
   };
 }
 
@@ -555,10 +584,8 @@ function updateStats(stats) {
     .on('click', function () {
       const filter = $(this).data('card-filter');
 
-      const now = new Date();
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-      const monthStartStr = monthStart.toISOString().split('T')[0];
-      const todayStr = now.toISOString().split('T')[0];
+      const todayStr = formatDateInTimeZone(new Date());
+      const monthStartStr = `${todayStr.slice(0, 7)}-01`;
 
       // Reset paging
       currentFilters.page = 1;
@@ -671,9 +698,7 @@ $(document).ready(function () {
   function fmtTime(v) {
     if (!v) return '';
     try {
-      const d = new Date(v);
-      if (isNaN(d.getTime())) return String(v);
-      return d.toLocaleString();
+      return formatDateTimeInTimeZone(v);
     } catch {
       return String(v);
     }
@@ -748,7 +773,12 @@ $(document).ready(function () {
         <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
           <div>
             <div class="text-[11px] uppercase tracking-wider text-gray-400">Customer</div>
-            <div class="text-gray-800 break-words">${escapeHtml(t?.email || 'N/A')}</div>
+            <div class="text-gray-800 break-words">${(() => {
+              const displayEmail = formatEmailDisplay(t?.email, t?.orderId);
+              return displayEmail === 'Not Provided'
+                ? '<span class="text-gray-400 italic">Not Provided</span>'
+                : escapeHtml(displayEmail);
+            })()}</div>
           </div>
           <div>
             <div class="text-[11px] uppercase tracking-wider text-gray-400">Card</div>
@@ -855,7 +885,8 @@ $(document).ready(function () {
     );
 
     const subtitleParts = [];
-    if (t?.email) subtitleParts.push(t.email);
+    const formattedEmail = formatEmailDisplay(t?.email, t?.orderId);
+    if (formattedEmail && formattedEmail !== 'Not Provided') subtitleParts.push(formattedEmail);
     if (t?.currency && t?.amount != null) subtitleParts.push(`${t.amount} ${t.currency}`);
     if (t?.transactionId) subtitleParts.push(`Txn: ${t.transactionId}`);
     $('#attemptsPanelSubtitle').text(subtitleParts.join(' • '));
@@ -957,8 +988,8 @@ function updateTable(transactions, total) {
     <!-- Main Row -->
     <div class="main-row grid grid-cols-8 gap-6 items-center">
 
-      <div class="date-cell text-sm font-medium text-gray-600">
-  ${new Date(t.createdAt).toISOString().split("T")[0]}
+      <div class="date-cell text-sm font-medium text-gray-600" title="${formatDateTimeInTimeZone(t.createdAt)}">
+  ${formatDateInTimeZone(t.createdAt)}
 </div>
 
       <div class="order-id font-bold text-lg text-blue-500 truncate max-w-[220px]" title="${t.orderId || ''}">
@@ -977,7 +1008,13 @@ function updateTable(transactions, total) {
 </div>
 
      <div class="truncate max-w-[200px] text-sm" title="${t.email || ""}">
-  <span class="email text-sm font-medium text-gray-600"><span class="copy-on-click">${t.email || "N/A"}</span></span>
+  ${(() => {
+    const displayEmail = formatEmailDisplay(t.email, t.orderId);
+    if (displayEmail === 'Not Provided') {
+      return '<span class="email text-sm font-medium text-gray-400 italic">Not Provided</span>';
+    }
+    return `<span class="email text-sm font-medium text-gray-600"><span class="copy-on-click">${escapeHtml(displayEmail)}</span></span>`;
+  })()}
 </div>
 
 <div class="card-number text-sm font-medium text-gray-600 font-mono"
@@ -1044,7 +1081,7 @@ function updateTable(transactions, total) {
               '${t.cardNumber || "N/A"}',
               '${t.amount}',
               '${t.currency}',
-              '${(t.email || "").replace(/'/g, "\\'")}',
+              '${(formatEmailDisplay(t.email, t.orderId)).replace(/'/g, "\\'")}',
               '${t.uuid || ""}'
             )"
             class="refund-button bg-gradient-to-r from-red-500 to-red-600 hover:from-red-600 hover:to-red-700 text-white font-bold py-2.5 px-6 rounded-lg shadow transform hover:scale-105 transition-all duration-200 text-sm flex items-center gap-2 whitespace-nowrap"
@@ -1180,9 +1217,7 @@ async function exportToCSV() {
 
     // Rows
     const rows = transactions.map((t) => {
-      const date = t.createdAt
-        ? new Date(t.createdAt).toISOString().split("T")[0]
-        : "N/A";
+      const date = formatDateInTimeZone(t.createdAt);
       const original = parseFloat(t.amount || 0).toFixed(2);
       const refunded =
         t.latestTotalRefunded != null
@@ -1194,7 +1229,7 @@ async function exportToCSV() {
       return `"${date}","${t.merchantId || "N/A"}","${
         t.orderId || "N/A"
       }","${original}","${refunded}","${t.currency || "LKR"}","${
-        t.email || "N/A"
+        formatEmailDisplay(t.email, t.orderId)
       }","${t.description || "N/A"}","${t.cardBrand || "N/A"}","${
         t.nameOnCard || "N/A"
       }","${maskedCard}","${status}"`;
@@ -1204,9 +1239,7 @@ async function exportToCSV() {
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `transactions_${
-      new Date().toISOString().split("T")[0]
-    }.csv`;
+    link.download = `transactions_${formatDateInTimeZone(new Date())}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1385,7 +1418,8 @@ function openRefundModal(
     `${refundData.originalAmount.toFixed(2)} ${currency}`
   );
 
-  $("#modalEmail").text(email || "N/A");
+  const displayEmail = formatEmailDisplay(email, orderId);
+  $("#modalEmail").text(displayEmail);
   $("#refundAmountInput").val("");
   $("#amountError").addClass("hidden");
 

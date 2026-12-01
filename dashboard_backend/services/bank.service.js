@@ -191,8 +191,12 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
     } else if (rootCustomer.lastName && rootCustomer.lastName.includes('@')) {
       email = rootCustomer.lastName;
     } else {
-      email = `${orderData.id}@${config.defaultEmailDomain}`;
+      email = 'Not Provided';
     }
+  }
+
+  if (!email || email.trim() === '' || email.toLowerCase() === 'n/a' || email.startsWith(`${orderData.id}@`)) {
+    email = 'Not Provided';
   }
 
   // Card Information
