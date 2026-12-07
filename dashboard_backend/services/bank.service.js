@@ -2,6 +2,7 @@ const axios = require('axios');
 const https = require('https');
 const crypto = require('crypto');
 const { getPaymentCollection } = require('../models/Payment');
+const { buildDashboardVisibilityFilter } = require('./payment.utils');
 
 /**
  * Extract tenant identifier from hostname or request hint
@@ -158,7 +159,12 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
   const isHelpage = cleanTenant === 'helpage';
   const collection = await getPaymentCollection(cleanTenant);
 
-  const amount = parseFloat(orderData.amount ?? orderData.merchantAmount ?? 0);
+  const capturedAmount = parseFloat(orderData.totalCapturedAmount ?? 0);
+  const rawOrderAmount = parseFloat(orderData.amount ?? orderData.merchantAmount ?? 0);
+  const amount =
+    String(orderData.result || '').toUpperCase() === 'SUCCESS' && capturedAmount > 0
+      ? capturedAmount
+      : (rawOrderAmount || capturedAmount || 0);
   const currency = String(orderData.currency ?? orderData.merchantCurrency ?? 'LKR').toUpperCase();
 
   const txList = Array.isArray(orderData.transaction) ? orderData.transaction : [];
@@ -178,6 +184,30 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
     fullName = 'N/A';
   }
 
+  const isRealCustomerEmail = (val, id) => {
+    if (!val || typeof val !== 'string') return false;
+    const trimmed = val.trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower === 'n/a' || lower === 'not provided') return false;
+    if (id && lower.startsWith(`${String(id).toLowerCase()}@`)) return false;
+    return true;
+  };
+
+  // Look up existing docs for this orderId (string or numeric) so we can preserve valid email & avoid orphaned duplicates
+  const strOrderId = String(orderData.id);
+  const existingOrderMatch = {
+    $or: [
+      { orderId: strOrderId },
+      ...(/^\d+$/.test(strOrderId) ? [{ orderId: Number(strOrderId) }] : []),
+    ],
+  };
+  const existingDocs = await collection
+    .find(existingOrderMatch)
+    .sort({ createdAt: -1, _id: -1 })
+    .toArray();
+  const latestExistingDoc = existingDocs[0] || null;
+
   // Customer Email Extraction
   let email = rootCustomer.email || txCustomer.email || '';
   if (!email) {
@@ -195,8 +225,9 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
     }
   }
 
-  if (!email || email.trim() === '' || email.toLowerCase() === 'n/a' || email.startsWith(`${orderData.id}@`)) {
-    email = 'Not Provided';
+  if (!isRealCustomerEmail(email, orderData.id)) {
+    const existingWithEmail = existingDocs.find(d => isRealCustomerEmail(d.email, orderData.id));
+    email = existingWithEmail ? existingWithEmail.email.trim() : 'Not Provided';
   }
 
   // Card Information
@@ -282,7 +313,7 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
   }
 
   const orderDoc = {
-    orderId: String(orderData.id),
+    orderId: strOrderId,
     amount,
     currency,
     description: String(description),
@@ -312,20 +343,36 @@ async function copyBankOrderToDatabase(orderData, tenant = 'malkey') {
     orderDoc.eCardEmail = true; // Mark eCard as handled so cron doesn't attempt to ping missing webhook URLs
   }
 
-  // Upsert to database (never duplicate orderId)
-  await collection.updateOne(
-    { orderId: String(orderData.id) },
-    {
-      $set: orderDoc,
-      $setOnInsert: {
-        uuid: crypto.randomUUID(),
-        createdAt: orderData.creationTime ? new Date(orderData.creationTime) : now,
+  let savedDoc;
+  if (latestExistingDoc) {
+    // Update the newest existing doc (e.g. an incomplete/un-synced session record) so it becomes visible on the dashboard
+    if (!latestExistingDoc.uuid) {
+      orderDoc.uuid = crypto.randomUUID();
+    }
+    if (!(latestExistingDoc.createdAt instanceof Date) || isNaN(latestExistingDoc.createdAt.getTime())) {
+      orderDoc.createdAt = createdAt;
+    }
+    await collection.updateOne(
+      { _id: latestExistingDoc._id },
+      { $set: orderDoc }
+    );
+    savedDoc = await collection.findOne({ _id: latestExistingDoc._id });
+  } else {
+    // Upsert to database (never duplicate orderId)
+    await collection.updateOne(
+      { orderId: strOrderId },
+      {
+        $set: orderDoc,
+        $setOnInsert: {
+          uuid: crypto.randomUUID(),
+          createdAt,
+        },
       },
-    },
-    { upsert: true }
-  );
+      { upsert: true }
+    );
+    savedDoc = await collection.findOne({ orderId: strOrderId });
+  }
 
-  const savedDoc = await collection.findOne({ orderId: String(orderData.id) });
   console.log(`[BankService] Successfully copied order ${orderData.id} to database '${cleanTenant}_paysafe' with bankSynced=true (${config.bankName})`);
 
   return savedDoc;
@@ -344,28 +391,36 @@ async function queryAndSyncBankOrder(hostname, referenceOrOrderId, options = {})
 
   const collection = await getPaymentCollection(tenant);
 
-  // Check if order already exists in database
-  const existingOrder = await collection.findOne({
+  // Only treat as "already in the database" if a dashboard-visible document exists for this orderId.
+  // Incomplete/unsynced session docs (e.g. missing paymentStatus/email or cron:false for malkey)
+  // are hidden from the dashboard and must be synced from the Bank API instead.
+  const orderIdMatch = {
     $or: [
       { orderId: cleanId },
-      { orderId: Number(cleanId) || cleanId }
-    ]
-  });
+      ...(/^\d+$/.test(cleanId) ? [{ orderId: Number(cleanId) }] : []),
+    ],
+  };
+  const visibilityFilter = buildDashboardVisibilityFilter(tenant);
 
-  if (existingOrder) {
-    console.log(`[BankService] Order ${cleanId} already exists in database '${tenant}_paysafe'`);
+  const existingVisibleOrder = await collection.findOne(
+    { $and: [orderIdMatch, visibilityFilter] },
+    { sort: { createdAt: -1, _id: -1 } }
+  );
+
+  if (existingVisibleOrder) {
+    console.log(`[BankService] Visible order ${cleanId} already exists in database '${tenant}_paysafe'`);
     return {
       success: true,
       alreadyExists: true,
       message: `This order is already in the database`,
-      transaction: existingOrder,
+      transaction: existingVisibleOrder,
     };
   }
 
   // 1. Fetch from bank API
   const orderData = await fetchBankOrder(cleanId, { tenant, ...options });
 
-  // 2. Save / upsert into MongoDB
+  // 2. Save / update into MongoDB
   const savedDoc = await copyBankOrderToDatabase(orderData, tenant);
 
   return {

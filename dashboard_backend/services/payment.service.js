@@ -1,6 +1,11 @@
 const { getPaymentCollection } = require("../models/Payment");
 const { getGatewayCredentials } = require("./refund.setting.services");
 const refundService = require("./refund.service");
+const {
+  buildDashboardVisibilityFilter,
+  resolveEffectiveAmount,
+  ADD_EFFECTIVE_AMOUNT_STAGE,
+} = require("./payment.utils");
 
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const BUSINESS_TIMEZONE = "Asia/Colombo";
@@ -88,19 +93,8 @@ async function fetchPayments(hostname, query) {
 
   const normalizedStatus = typeof status === 'string' ? status.toUpperCase() : undefined;
 
-  // Base filter
-  let baseFilter = {
-    // Only include docs that actually have a paymentStatus
-    paymentStatus: { $exists: true, $ne: null },
-
-    // Only show docs with a real email
-    email: { $exists: true, $ne: null, $ne: "" },
-  };
-
-  // Apply cron:true restriction only for malkey tenant
-  if (String(tenant).toLowerCase() === 'malkey') {
-    baseFilter.cron = true;
-  }
+  // Base filter (shared with bank.service.js so dashboard visibility & bank sync stay aligned)
+  let baseFilter = buildDashboardVisibilityFilter(tenant);
 
   if (from || to) {
     baseFilter.createdAt = {};
@@ -123,6 +117,7 @@ async function fetchPayments(hostname, query) {
   }
 
   if (search) {
+    const trimmedSearch = String(search).trim();
     baseFilter.$or = [
       { orderId: { $regex: search, $options: "i" } },
       { email: { $regex: search, $options: "i" } },
@@ -130,8 +125,13 @@ async function fetchPayments(hostname, query) {
       { cardNumber: { $regex: search, $options: "i" } },
     ];
 
+    // Also match orderIds stored as numbers in MongoDB
+    if (/^\d+$/.test(trimmedSearch)) {
+      baseFilter.$or.push({ orderId: Number(trimmedSearch) });
+    }
+
     // If searching for last 4 digits (e.g. "1234", "****1234", "••••1234", "xxxx1234")
-    const last4Match = search.trim().match(/(?:[•*xX\s]*(\d{4}))$/);
+    const last4Match = trimmedSearch.match(/(?:[•*xX\s]*(\d{4}))$/);
     if (last4Match) {
       const last4Digits = last4Match[1];
       baseFilter.$or.push({ cardNumber: { $regex: last4Digits + "\\s*$", $options: "i" } });
@@ -140,9 +140,6 @@ async function fetchPayments(hostname, query) {
 
   // Make a dedicated stats filter.
   const statsFilter = { ...baseFilter };
-
-  // Amount stats should be computed only for SUCCESS payments
-  const amountStatsFilter = { ...statsFilter, paymentStatus: "SUCCESS" };
 
   // FIXED: Correct syntax for dynamic sort
   let sortOption = { createdAt: -1 };
@@ -203,6 +200,7 @@ async function fetchPayments(hostname, query) {
       ...latestPerOrderPipelineBase,
       groupLatestPerOrderStage,
       replaceRootStage,
+      ADD_EFFECTIVE_AMOUNT_STAGE,
       addRefundCountStage,
       { $match: { refundCount: { $gt: 0 } } },
       { $sort: sortOption },
@@ -227,6 +225,7 @@ async function fetchPayments(hostname, query) {
       ...latestPerOrderPipelineBase,
       groupLatestPerOrderStage,
       replaceRootStage,
+      ADD_EFFECTIVE_AMOUNT_STAGE,
       { $sort: sortOption },
       { $skip: skip },
       { $limit: parseInt(limit) },
@@ -243,7 +242,7 @@ async function fetchPayments(hostname, query) {
       .toArray())[0]?.total || 0;
   }
 
-  // Enrich with latest refund
+  // Enrich with latest refund and authoritative amount
   const enriched = transactions.map((doc) => {
     const refundKeys = Object.keys(doc).filter((k) => /^refund-\d+$/.test(k));
     let latestRefund = null;
@@ -257,6 +256,7 @@ async function fetchPayments(hostname, query) {
 
     return {
       ...doc,
+      amount: resolveEffectiveAmount(doc),
       // ensure attempts is always returned as an array
       attempts: Array.isArray(doc.attempts) ? doc.attempts : [],
       latestTotalRefunded: latestRefund?.totalRefundedAmount ?? 0,
@@ -264,9 +264,14 @@ async function fetchPayments(hostname, query) {
     };
   });
 
-  // Stats: sum amounts correctly even if stored as strings
+  // Stats: sum authoritative amounts correctly on latest-per-orderId dataset
   const sumAmountPipeline = (filter, currency) => ([
     { $match: { ...filter, currency } },
+    { $sort: { createdAt: -1, _id: -1 } },
+    groupLatestPerOrderStage,
+    replaceRootStage,
+    { $match: { paymentStatus: "SUCCESS", currency } },
+    ADD_EFFECTIVE_AMOUNT_STAGE,
     {
       $group: {
         _id: null,
@@ -284,8 +289,8 @@ async function fetchPayments(hostname, query) {
     }
   ]);
 
-  const totalLKR = (await collection.aggregate(sumAmountPipeline(amountStatsFilter, "LKR")).toArray())[0]?.total || 0;
-  const totalUSD = (await collection.aggregate(sumAmountPipeline(amountStatsFilter, "USD")).toArray())[0]?.total || 0;
+  const totalLKR = (await collection.aggregate(sumAmountPipeline(statsFilter, "LKR")).toArray())[0]?.total || 0;
+  const totalUSD = (await collection.aggregate(sumAmountPipeline(statsFilter, "USD")).toArray())[0]?.total || 0;
 
   // This-month stats (same filters + createdAt in current month)
   const now = new Date();
@@ -300,12 +305,6 @@ async function fetchPayments(hostname, query) {
     },
   };
 
-  // This-month amount stats should be computed only for SUCCESS payments
-  const thisMonthAmountFilter = {
-    ...thisMonthFilter,
-    paymentStatus: "SUCCESS",
-  };
-
   // Use de-duplicated counting for these stats
   const thisMonthCount = await (async () => {
     const pipeline = [
@@ -317,8 +316,8 @@ async function fetchPayments(hostname, query) {
     return (await collection.aggregate(pipeline).toArray())[0]?.total || 0;
   })();
 
-  const thisMonthAmountLKR = (await collection.aggregate(sumAmountPipeline(thisMonthAmountFilter, "LKR")).toArray())[0]?.total || 0;
-  const thisMonthAmountUSD = (await collection.aggregate(sumAmountPipeline(thisMonthAmountFilter, "USD")).toArray())[0]?.total || 0;
+  const thisMonthAmountLKR = (await collection.aggregate(sumAmountPipeline(thisMonthFilter, "LKR")).toArray())[0]?.total || 0;
+  const thisMonthAmountUSD = (await collection.aggregate(sumAmountPipeline(thisMonthFilter, "USD")).toArray())[0]?.total || 0;
 
   const successful = await countLatestPerOrder({ paymentStatus: "SUCCESS" });
 
@@ -368,7 +367,7 @@ async function refundPayment_services(hostname, { uuid, amount, currency }) {
     );
   }
 
-  const originalAmount = parseFloat(originalPayment.amount);
+  const originalAmount = resolveEffectiveAmount(originalPayment);
   if (refundAmount > originalAmount) {
     throw new Error(`Refund (${refundAmount}) > original (${originalAmount})`);
   }

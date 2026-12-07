@@ -1,5 +1,6 @@
 
 const { getPaymentCollection } = require('../config/db');
+const { resolveEffectiveAmount } = require('./payment.utils');
 const puppeteer = require('puppeteer');
 const fs = require('fs').promises;
 const path = require('path');
@@ -19,12 +20,13 @@ function buildReplacements(payment, tenant) {
     const bankLogo = `file://${path.join(__dirname, '..', 'public', 'images', 'default-bank-logo.png')}`;
     const bankFooter = `© ${new Date().getFullYear()} ${payment.bank}. All rights reserved.`;
     const bankHeader = `${payment.bank} - Online Transfer`;
+    const effectiveAmount = resolveEffectiveAmount(payment);
 
     return {
          status: payment.paymentStatus || 'N/A',
         orderId: payment.orderId || 'N/A',
         currency: payment.currency || 'LKR',
-        amount: payment.amount != null ? Number(payment.amount).toFixed(2) : '0.00',
+        amount: effectiveAmount != null ? Number(effectiveAmount).toFixed(2) : '0.00',
         transactionId: payment.transactionId || 'N/A',
         dateTime: payment.updatedAt || payment.createdAt
             ? new Date(payment.updatedAt || payment.createdAt).toLocaleString('en-US', { timeZone: 'Asia/Colombo' })
@@ -61,7 +63,10 @@ async function generateReceiptPDF(tenant, orderId) {
     validateTenantAndOrderId(tenant, orderId);
 
     const paymentCollection = await getPaymentCollection(tenant);
-    const payment = await paymentCollection.findOne({ orderId });
+    const payment = await paymentCollection.findOne(
+        { orderId },
+        { sort: { createdAt: -1, _id: -1 } }
+    );
     if (!payment) throw new Error(`Payment not found for orderId: ${orderId}`);
 
     const replacements = buildReplacements(payment, tenant);

@@ -329,19 +329,24 @@ async function submitBankFetch() {
     });
 
     console.log("Bank query response:", response);
-    if (response.alreadyExists) {
-      showToast(response.message || "This order is already in the database", "warning");
+    if (response.alreadyExists || response.success) {
+      if (response.alreadyExists) {
+        showToast(response.message || "This order is already in the database", "warning");
+      } else {
+        showToast(response.message || `Order ${orderId} found in Bank API and copied!`, "success");
+      }
       closeBankFetchModal();
+      // Clear date & status filters so older or non-matching-status orders show up immediately
       currentFilters.search = orderId;
+      currentFilters.from = "";
+      currentFilters.to = "";
+      currentFilters.status = "ALL";
+      delete currentFilters.refundOnly;
       currentFilters.page = 1;
       $("#searchQuery").val(orderId);
-      loadData();
-    } else if (response.success) {
-      showToast(response.message || `Order ${orderId} found in Bank API and copied!`, "success");
-      closeBankFetchModal();
-      currentFilters.search = orderId;
-      currentFilters.page = 1;
-      $("#searchQuery").val(orderId);
+      $("#fromDate").val("");
+      $("#toDate").val("");
+      $("#transactionType").val("");
       loadData();
     } else {
       showToast(response.message || "Order not found in Bank API", "error");
