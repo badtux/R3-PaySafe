@@ -229,6 +229,15 @@ function formatEmailDisplay(email, orderId) {
   return cleanEmail;
 }
 
+function escapeHtml(v) {
+  return String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function getDefaultDateRange() {
   const now = new Date();
   const past = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
@@ -679,15 +688,6 @@ $(document).ready(function () {
   // -----------------------------
   // Attempts panel helpers
   // -----------------------------
-  function escapeHtml(v) {
-    return String(v ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
   function pill(label, tone) {
     const base = 'inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border';
     const map = {

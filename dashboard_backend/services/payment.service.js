@@ -150,7 +150,8 @@ async function fetchPayments(hostname, query) {
     }
   }
 
-  // Always de-duplicate by orderId: pick latest doc per orderId.
+  // De-duplicate by (orderId, Asia/Colombo calendar day): pick latest doc per orderId per day.
+  // Transactions with the same orderId on DIFFERENT days stay as separate orders and are not merged.
   // We sort by createdAt desc and _id desc so "latest" is stable even if createdAt ties.
   const latestPerOrderPipelineBase = [
     { $match: baseFilter },
@@ -171,14 +172,50 @@ async function fetchPayments(hostname, query) {
   };
   const groupLatestPerOrderStage = {
     $group: {
-      _id: "$orderId",
+      _id: {
+        orderId: {
+          $convert: {
+            input: "$orderId",
+            to: "string",
+            onError: "$orderId",
+            onNull: null,
+          },
+        },
+        day: {
+          $let: {
+            vars: {
+              createdDate: {
+                $convert: {
+                  input: "$createdAt",
+                  to: "date",
+                  onError: null,
+                  onNull: null,
+                },
+              },
+            },
+            in: {
+              $cond: [
+                { $ne: ["$$createdDate", null] },
+                {
+                  $dateToString: {
+                    format: "%Y-%m-%d",
+                    date: "$$createdDate",
+                    timezone: BUSINESS_TIMEZONE,
+                  },
+                },
+                "unknown",
+              ],
+            },
+          },
+        },
+      },
       doc: { $first: "$$ROOT" },
     },
   };
 
   const replaceRootStage = { $replaceRoot: { newRoot: "$doc" } };
 
-  // Stats should be computed on the same latest-per-orderId dataset as the table.
+  // Stats should be computed on the same latest-per-orderId-per-day dataset as the table.
   const countLatestPerOrder = async (extraMatch = null) => {
     const pipeline = [
       ...latestPerOrderPipelineBase,
