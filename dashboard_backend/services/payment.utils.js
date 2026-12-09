@@ -34,15 +34,19 @@ function toPositiveNumber(val) {
 
 /**
  * Resolve the authoritative transaction amount for a payment document.
- * If a successful PAYMENT/CAPTURE attempt (or captured order snapshot) exists in `attempts`,
- * prefer its captured/payment amount over a potentially stale top-level `doc.amount`.
+ * Prefer the per-transaction amount from the latest successful PAYMENT/CAPTURE attempt
+ * (`a.amount` / `a.transaction.amount`) over a potentially stale top-level `doc.amount`,
+ * and only fall back to cumulative order-level `order.totalCapturedAmount` when no
+ * per-transaction amount is available (so separate payments sharing an `orderId`, e.g.
+ * 9,800 + 10,000 = 19,800, display their individual amounts instead of the combined total).
  */
 function resolveEffectiveAmount(doc) {
   if (!doc) return 0;
 
   const attempts = Array.isArray(doc.attempts) ? doc.attempts : [];
+  const docAmt = toPositiveNumber(doc.amount);
 
-  // Priority 1: Latest successful PAYMENT / CAPTURE attempt
+  // Priority 1: Latest successful PAYMENT / CAPTURE attempt's own transaction amount
   for (let i = attempts.length - 1; i >= 0; i--) {
     const a = attempts[i];
     const type = String(a?.type || '').toUpperCase();
@@ -50,27 +54,35 @@ function resolveEffectiveAmount(doc) {
 
     if ((type === 'PAYMENT' || type === 'CAPTURE') && result === 'SUCCESS') {
       const resolved =
-        toPositiveNumber(a?.order?.totalCapturedAmount) ||
         toPositiveNumber(a?.amount) ||
         toPositiveNumber(a?.transaction?.amount) ||
+        docAmt ||
+        toPositiveNumber(a?.order?.totalCapturedAmount) ||
         toPositiveNumber(a?.order?.amount);
       if (resolved > 0) return resolved;
     }
   }
 
-  // Priority 2: Latest non-refund/non-void attempt with order.totalCapturedAmount > 0
+  // Priority 2: Document top-level amount (per-transaction)
+  if (docAmt > 0) return docAmt;
+
+  // Priority 3: Latest non-refund/non-void attempt amount or captured order total
   for (let i = attempts.length - 1; i >= 0; i--) {
     const a = attempts[i];
     const type = String(a?.type || '').toUpperCase();
     if (EXCLUDED_ATTEMPT_TYPES.has(type)) continue;
 
-    const captured = toPositiveNumber(a?.order?.totalCapturedAmount);
-    if (captured > 0) return captured;
+    const resolved =
+      toPositiveNumber(a?.amount) ||
+      toPositiveNumber(a?.transaction?.amount) ||
+      toPositiveNumber(a?.order?.totalCapturedAmount) ||
+      toPositiveNumber(a?.order?.amount);
+    if (resolved > 0) return resolved;
   }
 
   // Fallback: Document top-level amount
-  const docAmt = Number(doc.amount);
-  return Number.isFinite(docAmt) ? docAmt : 0;
+  const rawDocAmt = Number(doc.amount);
+  return Number.isFinite(rawDocAmt) ? rawDocAmt : 0;
 }
 
 /**
@@ -114,7 +126,7 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
                   },
                 },
               },
-              capturedAttempts: {
+              fallbackAttempts: {
                 $filter: {
                   input: '$$attemptsArr',
                   as: 'a',
@@ -131,16 +143,59 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
                         ],
                       },
                       {
-                        $gt: [
+                        $or: [
                           {
-                            $convert: {
-                              input: '$$a.order.totalCapturedAmount',
-                              to: 'double',
-                              onError: 0,
-                              onNull: 0,
-                            },
+                            $gt: [
+                              {
+                                $convert: {
+                                  input: '$$a.amount',
+                                  to: 'double',
+                                  onError: 0,
+                                  onNull: 0,
+                                },
+                              },
+                              0,
+                            ],
                           },
-                          0,
+                          {
+                            $gt: [
+                              {
+                                $convert: {
+                                  input: '$$a.transaction.amount',
+                                  to: 'double',
+                                  onError: 0,
+                                  onNull: 0,
+                                },
+                              },
+                              0,
+                            ],
+                          },
+                          {
+                            $gt: [
+                              {
+                                $convert: {
+                                  input: '$$a.order.totalCapturedAmount',
+                                  to: 'double',
+                                  onError: 0,
+                                  onNull: 0,
+                                },
+                              },
+                              0,
+                            ],
+                          },
+                          {
+                            $gt: [
+                              {
+                                $convert: {
+                                  input: '$$a.order.amount',
+                                  to: 'double',
+                                  onError: 0,
+                                  onNull: 0,
+                                },
+                              },
+                              0,
+                            ],
+                          },
                         ],
                       },
                     ],
@@ -152,19 +207,11 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
               $let: {
                 vars: {
                   latestSuccessPayment: { $arrayElemAt: ['$$successPaymentAttempts', -1] },
-                  latestCaptured: { $arrayElemAt: ['$$capturedAttempts', -1] },
+                  latestFallback: { $arrayElemAt: ['$$fallbackAttempts', -1] },
                 },
                 in: {
                   $let: {
                     vars: {
-                      p1Captured: {
-                        $convert: {
-                          input: '$$latestSuccessPayment.order.totalCapturedAmount',
-                          to: 'double',
-                          onError: 0,
-                          onNull: 0,
-                        },
-                      },
                       p1Amount: {
                         $convert: {
                           input: '$$latestSuccessPayment.amount',
@@ -181,6 +228,14 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
                           onNull: 0,
                         },
                       },
+                      p1Captured: {
+                        $convert: {
+                          input: '$$latestSuccessPayment.order.totalCapturedAmount',
+                          to: 'double',
+                          onError: 0,
+                          onNull: 0,
+                        },
+                      },
                       p1OrderAmount: {
                         $convert: {
                           input: '$$latestSuccessPayment.order.amount',
@@ -189,9 +244,33 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
                           onNull: 0,
                         },
                       },
-                      p2Captured: {
+                      p3Amount: {
                         $convert: {
-                          input: '$$latestCaptured.order.totalCapturedAmount',
+                          input: '$$latestFallback.amount',
+                          to: 'double',
+                          onError: 0,
+                          onNull: 0,
+                        },
+                      },
+                      p3TxAmount: {
+                        $convert: {
+                          input: '$$latestFallback.transaction.amount',
+                          to: 'double',
+                          onError: 0,
+                          onNull: 0,
+                        },
+                      },
+                      p3Captured: {
+                        $convert: {
+                          input: '$$latestFallback.order.totalCapturedAmount',
+                          to: 'double',
+                          onError: 0,
+                          onNull: 0,
+                        },
+                      },
+                      p3OrderAmount: {
+                        $convert: {
+                          input: '$$latestFallback.order.amount',
                           to: 'double',
                           onError: 0,
                           onNull: 0,
@@ -200,25 +279,49 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
                     },
                     in: {
                       $cond: [
-                        { $gt: ['$$p1Captured', 0] },
-                        '$$p1Captured',
+                        { $gt: ['$$p1Amount', 0] },
+                        '$$p1Amount',
                         {
                           $cond: [
-                            { $gt: ['$$p1Amount', 0] },
-                            '$$p1Amount',
+                            { $gt: ['$$p1TxAmount', 0] },
+                            '$$p1TxAmount',
                             {
                               $cond: [
-                                { $gt: ['$$p1TxAmount', 0] },
-                                '$$p1TxAmount',
+                                { $gt: ['$$docAmount', 0] },
+                                '$$docAmount',
                                 {
                                   $cond: [
-                                    { $gt: ['$$p1OrderAmount', 0] },
-                                    '$$p1OrderAmount',
+                                    { $gt: ['$$p1Captured', 0] },
+                                    '$$p1Captured',
                                     {
                                       $cond: [
-                                        { $gt: ['$$p2Captured', 0] },
-                                        '$$p2Captured',
-                                        '$$docAmount',
+                                        { $gt: ['$$p1OrderAmount', 0] },
+                                        '$$p1OrderAmount',
+                                        {
+                                          $cond: [
+                                            { $gt: ['$$p3Amount', 0] },
+                                            '$$p3Amount',
+                                            {
+                                              $cond: [
+                                                { $gt: ['$$p3TxAmount', 0] },
+                                                '$$p3TxAmount',
+                                                {
+                                                  $cond: [
+                                                    { $gt: ['$$p3Captured', 0] },
+                                                    '$$p3Captured',
+                                                    {
+                                                      $cond: [
+                                                        { $gt: ['$$p3OrderAmount', 0] },
+                                                        '$$p3OrderAmount',
+                                                        '$$docAmount',
+                                                      ],
+                                                    },
+                                                  ],
+                                                },
+                                              ],
+                                            },
+                                          ],
+                                        },
                                       ],
                                     },
                                   ],
