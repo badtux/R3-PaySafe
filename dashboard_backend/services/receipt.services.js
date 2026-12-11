@@ -1,6 +1,6 @@
 
 const { getPaymentCollection } = require('../config/db');
-const { resolveEffectiveAmount } = require('./payment.utils');
+const { resolveEffectiveAmount, pickCanonicalOrderDoc } = require('./payment.utils');
 const puppeteer = require('puppeteer');
 const fs = require('fs').promises;
 const path = require('path');
@@ -63,10 +63,16 @@ async function generateReceiptPDF(tenant, orderId) {
     validateTenantAndOrderId(tenant, orderId);
 
     const paymentCollection = await getPaymentCollection(tenant);
-    const payment = await paymentCollection.findOne(
-        { orderId },
-        { sort: { createdAt: -1, _id: -1 } }
-    );
+    const docs = await paymentCollection
+        .find({
+            $or: [
+                { orderId: String(orderId) },
+                ...(/^\d+$/.test(String(orderId)) ? [{ orderId: Number(orderId) }] : []),
+            ],
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray();
+    const payment = pickCanonicalOrderDoc(docs);
     if (!payment) throw new Error(`Payment not found for orderId: ${orderId}`);
 
     const replacements = buildReplacements(payment, tenant);

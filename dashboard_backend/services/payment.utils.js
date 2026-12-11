@@ -343,8 +343,315 @@ const ADD_EFFECTIVE_AMOUNT_STAGE = {
   },
 };
 
+const POST_PAYMENT_GHOST_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour
+const CREATED_AFTER_PAYMENT_TOLERANCE_MS = 60 * 1000; // 1 minute
+
+/**
+ * MongoDB aggregation stages that:
+ * 1. Exclude post-payment ghost copies (non-bankSynced SUCCESS docs whose `createdAt`
+ *    is more than 1 hour AFTER the actual bank payment timestamp — e.g. a later checkout
+ *    session that reused an already-captured `orderId` and had the old SUCCESS result
+ *    copied onto it by the cron job).
+ * 2. Deduplicate strictly by normalized string `orderId`, preferring:
+ *    refunded docs -> SUCCESS docs -> sessions created before/at payment time -> newest createdAt.
+ * 3. Strip temporary internal helper fields from the output documents.
+ */
+function buildCanonicalOrderPipelineStages(matchFilter) {
+  return [
+    { $match: matchFilter },
+    {
+      $addFields: {
+        __hasRefund: {
+          $cond: [
+            {
+              $or: [
+                {
+                  $gt: [
+                    {
+                      $convert: {
+                        input: '$latestTotalRefunded',
+                        to: 'double',
+                        onError: 0,
+                        onNull: 0,
+                      },
+                    },
+                    0,
+                  ],
+                },
+                {
+                  $gt: [
+                    {
+                      $size: {
+                        $filter: {
+                          input: { $objectToArray: '$$ROOT' },
+                          as: 'field',
+                          cond: { $regexMatch: { input: '$$field.k', regex: /^refund-\d+$/ } },
+                        },
+                      },
+                    },
+                    0,
+                  ],
+                },
+              ],
+            },
+            1,
+            0,
+          ],
+        },
+        __isSuccess: {
+          $cond: [
+            { $eq: [{ $toUpper: { $ifNull: ['$paymentStatus', ''] } }, 'SUCCESS'] },
+            1,
+            0,
+          ],
+        },
+        __isBankSynced: {
+          $or: [
+            { $eq: ['$bankSynced', true] },
+            { $eq: ['$copiedFromBank', true] },
+            { $eq: ['$isBankSync', true] },
+          ],
+        },
+        __paymentDeltaMs: {
+          $let: {
+            vars: {
+              createdDate: {
+                $convert: { input: '$createdAt', to: 'date', onError: null, onNull: null },
+              },
+              updatedDate: {
+                $convert: { input: '$updatedAt', to: 'date', onError: null, onNull: null },
+              },
+              successPayAttempts: {
+                $filter: {
+                  input: { $cond: [{ $isArray: '$attempts' }, '$attempts', []] },
+                  as: 'a',
+                  cond: {
+                    $and: [
+                      {
+                        $in: [
+                          { $toUpper: { $ifNull: ['$$a.type', ''] } },
+                          ['PAYMENT', 'CAPTURE'],
+                        ],
+                      },
+                      {
+                        $eq: [
+                          { $toUpper: { $ifNull: ['$$a.finalResult', ''] } },
+                          'SUCCESS',
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            in: {
+              $let: {
+                vars: {
+                  latestPay: { $arrayElemAt: ['$$successPayAttempts', -1] },
+                },
+                in: {
+                  $let: {
+                    vars: {
+                      attemptTime: {
+                        $ifNull: [
+                          {
+                            $convert: {
+                              input: '$$latestPay.timeOfRecord',
+                              to: 'date',
+                              onError: null,
+                              onNull: null,
+                            },
+                          },
+                          {
+                            $convert: {
+                              input: '$$latestPay.timeOfLastUpdate',
+                              to: 'date',
+                              onError: null,
+                              onNull: null,
+                            },
+                          },
+                        ],
+                      },
+                    },
+                    in: {
+                      $let: {
+                        vars: {
+                          paymentTime: { $ifNull: ['$$attemptTime', '$$updatedDate'] },
+                        },
+                        in: {
+                          $cond: [
+                            {
+                              $and: [
+                                { $ne: ['$$createdDate', null] },
+                                { $ne: ['$$paymentTime', null] },
+                              ],
+                            },
+                            { $subtract: ['$$createdDate', '$$paymentTime'] },
+                            null,
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      $match: {
+        $nor: [
+          {
+            __isSuccess: 1,
+            __isBankSynced: false,
+            __paymentDeltaMs: { $gt: POST_PAYMENT_GHOST_THRESHOLD_MS },
+          },
+        ],
+      },
+    },
+    {
+      $addFields: {
+        __isCreatedAfterPayment: {
+          $cond: [
+            {
+              $and: [
+                { $eq: ['$__isSuccess', 1] },
+                { $eq: ['$__isBankSynced', false] },
+                { $ne: ['$__paymentDeltaMs', null] },
+                { $gt: ['$__paymentDeltaMs', CREATED_AFTER_PAYMENT_TOLERANCE_MS] },
+              ],
+            },
+            1,
+            0,
+          ],
+        },
+      },
+    },
+    {
+      $sort: {
+        __hasRefund: -1,
+        __isSuccess: -1,
+        __isCreatedAfterPayment: 1,
+        createdAt: -1,
+        _id: -1,
+      },
+    },
+    {
+      $group: {
+        _id: {
+          $ifNull: [
+            {
+              $convert: {
+                input: '$orderId',
+                to: 'string',
+                onError: '$orderId',
+                onNull: null,
+              },
+            },
+            '$_id',
+          ],
+        },
+        doc: { $first: '$$ROOT' },
+      },
+    },
+    { $replaceRoot: { newRoot: '$doc' } },
+    {
+      $project: {
+        __hasRefund: 0,
+        __isSuccess: 0,
+        __isBankSynced: 0,
+        __paymentDeltaMs: 0,
+        __isCreatedAfterPayment: 0,
+      },
+    },
+  ];
+}
+
+function toValidDate(value) {
+  if (!value) return null;
+  const d = value instanceof Date ? value : new Date(value);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function getDocPaymentDeltaMs(doc) {
+  const createdDate = toValidDate(doc?.createdAt);
+  if (!createdDate) return null;
+
+  const attempts = Array.isArray(doc?.attempts) ? doc.attempts : [];
+  let attemptTime = null;
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const a = attempts[i];
+    const type = String(a?.type || '').toUpperCase();
+    const result = String(a?.finalResult || '').toUpperCase();
+    if ((type === 'PAYMENT' || type === 'CAPTURE') && result === 'SUCCESS') {
+      attemptTime = toValidDate(a?.timeOfRecord) || toValidDate(a?.timeOfLastUpdate);
+      if (attemptTime) break;
+    }
+  }
+
+  const paymentTime = attemptTime || toValidDate(doc?.updatedAt);
+  if (!paymentTime) return null;
+  return createdDate.getTime() - paymentTime.getTime();
+}
+
+/**
+ * Pick the canonical payment document among multiple documents sharing the same orderId,
+ * mirroring buildCanonicalOrderPipelineStages().
+ */
+function pickCanonicalOrderDoc(docs) {
+  if (!Array.isArray(docs) || docs.length === 0) return null;
+
+  const scored = docs.map((doc) => {
+    const hasRefund =
+      toPositiveNumber(doc?.latestTotalRefunded) > 0 ||
+      Object.keys(doc || {}).some((k) => /^refund-\d+$/.test(k))
+        ? 1
+        : 0;
+    const isSuccess = String(doc?.paymentStatus || '').toUpperCase() === 'SUCCESS' ? 1 : 0;
+    const isBankSynced = !!(doc?.bankSynced || doc?.copiedFromBank || doc?.isBankSync);
+    const deltaMs = getDocPaymentDeltaMs(doc);
+    const isPostPaymentGhost =
+      isSuccess === 1 && !isBankSynced && deltaMs !== null && deltaMs > POST_PAYMENT_GHOST_THRESHOLD_MS;
+    const isCreatedAfterPayment =
+      isSuccess === 1 && !isBankSynced && deltaMs !== null && deltaMs > CREATED_AFTER_PAYMENT_TOLERANCE_MS
+        ? 1
+        : 0;
+    const createdMs = toValidDate(doc?.createdAt)?.getTime() || 0;
+    const idStr = String(doc?._id || '');
+
+    return {
+      doc,
+      hasRefund,
+      isSuccess,
+      isPostPaymentGhost,
+      isCreatedAfterPayment,
+      createdMs,
+      idStr,
+    };
+  });
+
+  const nonGhosts = scored.filter((item) => !item.isPostPaymentGhost);
+  const candidates = nonGhosts.length > 0 ? nonGhosts : scored;
+
+  candidates.sort((a, b) => {
+    if (b.hasRefund !== a.hasRefund) return b.hasRefund - a.hasRefund;
+    if (b.isSuccess !== a.isSuccess) return b.isSuccess - a.isSuccess;
+    if (a.isCreatedAfterPayment !== b.isCreatedAfterPayment) {
+      return a.isCreatedAfterPayment - b.isCreatedAfterPayment;
+    }
+    if (b.createdMs !== a.createdMs) return b.createdMs - a.createdMs;
+    return b.idStr.localeCompare(a.idStr);
+  });
+
+  return candidates[0]?.doc || null;
+}
+
 module.exports = {
   buildDashboardVisibilityFilter,
   resolveEffectiveAmount,
   ADD_EFFECTIVE_AMOUNT_STAGE,
+  buildCanonicalOrderPipelineStages,
+  pickCanonicalOrderDoc,
 };

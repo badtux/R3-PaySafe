@@ -5,6 +5,7 @@ const {
   buildDashboardVisibilityFilter,
   resolveEffectiveAmount,
   ADD_EFFECTIVE_AMOUNT_STAGE,
+  buildCanonicalOrderPipelineStages,
 } = require("./payment.utils");
 
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -150,13 +151,10 @@ async function fetchPayments(hostname, query) {
     }
   }
 
-  // De-duplicate by (orderId, Asia/Colombo calendar day): pick latest doc per orderId per day.
-  // Transactions with the same orderId on DIFFERENT days stay as separate orders and are not merged.
-  // We sort by createdAt desc and _id desc so "latest" is stable even if createdAt ties.
-  const latestPerOrderPipelineBase = [
-    { $match: baseFilter },
-    { $sort: { createdAt: -1, _id: -1 } },
-  ];
+  // De-duplicate strictly by normalized orderId and exclude post-payment ghost copies
+  // (e.g. a later checkout session reusing an already-captured orderId that had an older
+  // SUCCESS result copied onto it by the cron job).
+  const canonicalOrderStages = buildCanonicalOrderPipelineStages(baseFilter);
   const addRefundCountStage = {
     $addFields: {
       refundCount: {
@@ -170,58 +168,10 @@ async function fetchPayments(hostname, query) {
       },
     },
   };
-  const groupLatestPerOrderStage = {
-    $group: {
-      _id: {
-        orderId: {
-          $convert: {
-            input: "$orderId",
-            to: "string",
-            onError: "$orderId",
-            onNull: null,
-          },
-        },
-        day: {
-          $let: {
-            vars: {
-              createdDate: {
-                $convert: {
-                  input: "$createdAt",
-                  to: "date",
-                  onError: null,
-                  onNull: null,
-                },
-              },
-            },
-            in: {
-              $cond: [
-                { $ne: ["$$createdDate", null] },
-                {
-                  $dateToString: {
-                    format: "%Y-%m-%d",
-                    date: "$$createdDate",
-                    timezone: BUSINESS_TIMEZONE,
-                  },
-                },
-                "unknown",
-              ],
-            },
-          },
-        },
-      },
-      doc: { $first: "$$ROOT" },
-    },
-  };
 
-  const replaceRootStage = { $replaceRoot: { newRoot: "$doc" } };
-
-  // Stats should be computed on the same latest-per-orderId-per-day dataset as the table.
+  // Stats should be computed on the same canonical per-orderId dataset as the table.
   const countLatestPerOrder = async (extraMatch = null) => {
-    const pipeline = [
-      ...latestPerOrderPipelineBase,
-      groupLatestPerOrderStage,
-      replaceRootStage,
-    ];
+    const pipeline = [...canonicalOrderStages];
     if (extraMatch) pipeline.push({ $match: extraMatch });
     pipeline.push({ $count: 'total' });
     return (await collection.aggregate(pipeline).toArray())[0]?.total || 0;
@@ -234,9 +184,7 @@ async function fetchPayments(hostname, query) {
     console.log('REFUND-ONLY MODE ON');
 
     const pipeline = [
-      ...latestPerOrderPipelineBase,
-      groupLatestPerOrderStage,
-      replaceRootStage,
+      ...canonicalOrderStages,
       ADD_EFFECTIVE_AMOUNT_STAGE,
       addRefundCountStage,
       { $match: { refundCount: { $gt: 0 } } },
@@ -249,9 +197,7 @@ async function fetchPayments(hostname, query) {
 
     total = (await collection
       .aggregate([
-        ...latestPerOrderPipelineBase,
-        groupLatestPerOrderStage,
-        replaceRootStage,
+        ...canonicalOrderStages,
         addRefundCountStage,
         { $match: { refundCount: { $gt: 0 } } },
         { $count: "total" },
@@ -259,9 +205,7 @@ async function fetchPayments(hostname, query) {
       .toArray())[0]?.total || 0;
   } else {
     const pipeline = [
-      ...latestPerOrderPipelineBase,
-      groupLatestPerOrderStage,
-      replaceRootStage,
+      ...canonicalOrderStages,
       ADD_EFFECTIVE_AMOUNT_STAGE,
       { $sort: sortOption },
       { $skip: skip },
@@ -272,8 +216,7 @@ async function fetchPayments(hostname, query) {
 
     total = (await collection
       .aggregate([
-        ...latestPerOrderPipelineBase,
-        groupLatestPerOrderStage,
+        ...canonicalOrderStages,
         { $count: "total" },
       ])
       .toArray())[0]?.total || 0;
@@ -301,12 +244,9 @@ async function fetchPayments(hostname, query) {
     };
   });
 
-  // Stats: sum authoritative amounts correctly on latest-per-orderId dataset
+  // Stats: sum authoritative amounts correctly on canonical per-orderId dataset
   const sumAmountPipeline = (filter, currency) => ([
-    { $match: { ...filter, currency } },
-    { $sort: { createdAt: -1, _id: -1 } },
-    groupLatestPerOrderStage,
-    replaceRootStage,
+    ...buildCanonicalOrderPipelineStages({ ...filter, currency }),
     { $match: { paymentStatus: "SUCCESS", currency } },
     ADD_EFFECTIVE_AMOUNT_STAGE,
     {
@@ -345,9 +285,7 @@ async function fetchPayments(hostname, query) {
   // Use de-duplicated counting for these stats
   const thisMonthCount = await (async () => {
     const pipeline = [
-      { $match: thisMonthFilter },
-      { $sort: { createdAt: -1, _id: -1 } },
-      groupLatestPerOrderStage,
+      ...buildCanonicalOrderPipelineStages(thisMonthFilter),
       { $count: 'total' },
     ];
     return (await collection.aggregate(pipeline).toArray())[0]?.total || 0;
